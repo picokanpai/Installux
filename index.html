@@ -479,10 +479,14 @@ function buildQuery(f){
     a(`criteria[${ci}][link]`,'OR');a(`criteria[${ci}][field]`,'12');a(`criteria[${ci}][searchtype]`,'equals');a(`criteria[${ci}][value]`,'4');ci++;
   }
   // Date range (full years — month filter done client-side)
+  // Date field depends on status:
+  // Résolu+Clos → field=17 (date de clôture)
+  // Ouvert/autres → field=15 (date de création)
+  const dateField = (f.statuts.includes('closed') && !f.statuts.includes('open')) ? '17' : '15';
   if(f.years.length>0){
     const minY=Math.min(...f.years),maxY=Math.max(...f.years);
-    a(`criteria[${ci}][link]`,'AND');a(`criteria[${ci}][field]`,'15');a(`criteria[${ci}][searchtype]`,'morethan');a(`criteria[${ci}][value]`,`${minY}-01-01`);ci++;
-    a(`criteria[${ci}][link]`,'AND');a(`criteria[${ci}][field]`,'15');a(`criteria[${ci}][searchtype]`,'lessthan');a(`criteria[${ci}][value]`,`${maxY}-12-31`);ci++;
+    a(`criteria[${ci}][link]`,'AND');a(`criteria[${ci}][field]`,dateField);a(`criteria[${ci}][searchtype]`,'morethan');a(`criteria[${ci}][value]`,`${minY}-01-01`);ci++;
+    a(`criteria[${ci}][link]`,'AND');a(`criteria[${ci}][field]`,dateField);a(`criteria[${ci}][searchtype]`,'lessthan');a(`criteria[${ci}][value]`,`${maxY}-12-31`);ci++;
   }
   // Groups
   if(f.groups.length>0){
@@ -504,8 +508,8 @@ function buildQuery(f){
       a(`criteria[${ci}][criteria][${i}][value]`,String(tid));
     });ci++;
   }
-  // Categories — server-side only if not all selected (avoid query issues with many OR)
-  if(f.categories.length>0&&f.categories.length<CATEGORIES.length){
+  // Categories — always filter server-side when at least one is selected
+  if(f.categories.length>0){
     a(`criteria[${ci}][link]`,'AND');
     f.categories.forEach((cid,i)=>{
       if(i>0)a(`criteria[${ci}][criteria][${i}][link]`,'OR');
@@ -514,7 +518,8 @@ function buildQuery(f){
       a(`criteria[${ci}][criteria][${i}][value]`,String(cid));
     });ci++;
   }
-  [{k:0,v:2},{k:1,v:1},{k:2,v:12},{k:3,v:7},{k:4,v:15},{k:5,v:5},{k:6,v:8}].forEach(({k,v})=>a(`forcedisplay[${k}]`,v));
+  const dateFieldNum = (f.statuts.includes('closed') && !f.statuts.includes('open')) ? 17 : 15;
+  [{k:0,v:2},{k:1,v:1},{k:2,v:12},{k:3,v:7},{k:4,v:dateFieldNum},{k:5,v:5},{k:6,v:8}].forEach(({k,v})=>a(`forcedisplay[${k}]`,v));
   a('range','0-9999');
   return p.join('&');
 }
@@ -534,22 +539,34 @@ async function loadCurrentPeriod(){
   charts[period]={};
   try{
     showStatus(`Chargement des tickets — Période ${period}...`);
-    const data=await apiGet('/search/Ticket?'+buildQuery(f));
+    const query=buildQuery(f);
+
+    // ── DEBUG : affiche l'URL construite dans la console et dans un alert ──
+    const fullUrl=BASE+'/search/Ticket?'+query;
+    console.log('🔍 URL Dashboard :', fullUrl);
+    // Affiche temporairement l'URL dans le panneau statut pour copier/coller
+    document.getElementById('statusMsg').innerHTML=`
+      <div style="word-break:break-all;font-size:10px;font-family:monospace;">
+        <b>URL envoyée :</b><br>${fullUrl}
+      </div>`;
+    await new Promise(r=>setTimeout(r,100)); // laisser le DOM se mettre à jour
+
+    const data=await apiGet('/search/Ticket?'+query);
+    const useClosureDate = f.statuts.includes('closed') && !f.statuts.includes('open');
     let tickets=(data.data||[]).map(row=>({
       id:+row['2'],name:row['1']||'(sans titre)',status:+row['12'],
-      // field 7 returns completename string ("Application > Divalto") — map to id
       catId: CAT_BY_COMPLETENAME[row['7']] || +row['7'] || 0,
-      date:(row['15']||'').substring(0,10),
+      date:(useClosureDate ? row['17'] : row['15'] || row['17'] || '').substring(0,10),
       techId:+row['5']||0,groupId:+row['8']||0,
     }));
-    // Client-side filter: year, month, category
-    const ys=new Set(f.years),ms=new Set(f.months),cs=new Set(f.categories);
+    // Client-side filter: year + month only
+    // Category is already filtered server-side by GLPI — no client filter to avoid
+    // dropping tickets with unknown/sub-completenames
+    const ys=new Set(f.years),ms=new Set(f.months);
     tickets=tickets.filter(t=>{
       if(!t.date)return false;
       const y=+t.date.substring(0,4),m=+t.date.substring(5,7);
-      if(!ys.has(y)||!ms.has(m))return false;
-      if(f.categories.length===CATEGORIES.length)return cs.has(t.catId);
-      return true;
+      return ys.has(y)&&ms.has(m);
     });
     showStatus(`${tickets.length} ticket(s) — chargement des coûts...`);
     // Fetch ALL costs
